@@ -1,62 +1,100 @@
 name: Daily offers check
 
-# Runs shortly after the daily 09:00 (Asia/Colombo, UTC+5:30) Offer Scout
-# run should have pushed — 04:30 UTC. Fails if today's (or yesterday's, to
-# tolerate timezone edges) offers file is missing, so a silent missed run
-# becomes a visible red X and an email from GitHub.
+# Watchdog for the daily Offer Scout run (09:00 Asia/Colombo).
+# At 10:10 Colombo this workflow verifies that today's (or yesterday's)
+# offers file landed in md/. If it is missing, it opens a GitHub issue with
+# the exact prompt needed to re-run the agent; the issue auto-closes once
+# the file appears. Can also be run manually for any date from the Actions tab.
 
 on:
   schedule:
     - cron: '40 4 * * *'   # 10:10 Asia/Colombo daily
-  workflow_dispatch:        # allow manual runs from the Actions tab
+  workflow_dispatch:
+    inputs:
+      date:
+        description: 'Date to check (YYYY-MM-DD, Asia/Colombo). Leave empty for today/yesterday.'
+        required: false
+        default: ''
 
 permissions:
   contents: read
+  issues: write
 
 jobs:
   check:
-    name: Verify today's offers file exists
+    name: Verify the daily offers file
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Check for today's offers file (Asia/Colombo)
+      - name: Check offers file, alert if missing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          INPUT_DATE: ${{ inputs.date }}
         run: |
           set -euo pipefail
-          # GitHub runners are UTC; compute the Colombo date explicitly.
-          COLOMBO_TODAY=$(TZ=Asia/Colombo date +%F)
-          COLOMBO_YESTERDAY=$(TZ=Asia/Colombo date -d 'yesterday' +%F)
-          echo "Colombo today: ${COLOMBO_TODAY}, yesterday: ${COLOMBO_YESTERDAY}"
+
+          # Label used for alert issues (ok if it already exists).
+          gh label create offer-scout --color D93F0B --description "Daily Offer Scout watchdog alerts" 2>/dev/null || true
+
+          # Which dates count as "the latest expected file"?
+          if [[ -n "${INPUT_DATE}" ]]; then
+            DATES=("${INPUT_DATE}")
+          else
+            DATES=("$(TZ=Asia/Colombo date +%F)" "$(TZ=Asia/Colombo date -d 'yesterday' +%F)")
+          fi
+          echo "Dates to check: ${DATES[*]}"
 
           found=""
-          for d in "${COLOMBO_TODAY}" "${COLOMBO_YESTERDAY}"; do
-            if ls md/${d}-offers*.md >/dev/null 2>&1; then
+          for d in "${DATES[@]}"; do
+            if ls "md/${d}"-offers*.md >/dev/null 2>&1; then
               found="${d}"
               break
             fi
           done
 
           if [[ -z "$found" ]]; then
-            echo "::error::No offers file found for ${COLOMBO_TODAY} or ${COLOMBO_YESTERDAY}. The daily Offer Scout run may have failed."
+            echo "::error::No offers file found for ${DATES[*]}. The daily Offer Scout run may have failed."
+            TITLE="Offer Scout: no offers file for ${DATES[0]}"
+            EXISTING=$(gh issue list --repo "${REPO}" --label offer-scout --state open --json title --jq '.[].title' || true)
+            if grep -qxF "${TITLE}" <<<"${EXISTING}"; then
+              echo "An open alert for ${DATES[0]} already exists; not filing a duplicate."
+            else
+              BODY="The scheduled check found no md/${DATES[0]}-offers.md file (yesterday's file was also checked and is missing).
+
+          What to do: start the Offer Scout agent and send it the daily trigger prompt from the 'Daily trigger' section of scripts/OFFER_SCOUT_RUNBOOK.md (workspace /home/z/my-project). The agent will research and verify offers, write md/${DATES[0]}-offers.md, and push it via scripts/offer_scout_push.sh.
+
+          This issue closes automatically once the file lands in the repo."
+              gh issue create --repo "${REPO}" --label offer-scout --title "${TITLE}" --body "${BODY}"
+            fi
             exit 1
           fi
 
-          echo "Found offers file(s): $(ls md/${found}-offers*.md)"
-          FILE=$(ls md/${found}-offers*.md | sort -V | tail -n 1)
+          FILE=$(ls "md/${found}"-offers*.md | sort -V | tail -n 1)
+          echo "Latest offers file: ${FILE}"
 
-          # Sanity checks on the file content
-          if ! grep -q "^# Offers for ${found} (Asia/Colombo)" "$FILE"; then
+          if ! grep -q "^# Offers for ${found} (Asia/Colombo)" "${FILE}"; then
             echo "::error::${FILE} is missing the required H1 heading."
             exit 1
           fi
-          if ! grep -q '^\*\*Summary:\*\*' "$FILE"; then
+          if ! grep -q '^\*\*Summary:\*\*' "${FILE}"; then
             echo "::error::${FILE} is missing the Summary line."
             exit 1
           fi
-          if ! grep -q '^## Run log' "$FILE"; then
+          if ! grep -q '^## Run log' "${FILE}"; then
             echo "::error::${FILE} is missing the Run log section."
             exit 1
           fi
+          echo "OK: ${FILE} passed all structure checks."
 
-          echo "OK: ${FILE} passed structure checks."
+          # Close any alert issues whose date now has a file in the repo.
+          ALERTS=$(gh issue list --repo "${REPO}" --label offer-scout --state open --json number,title --jq '.[] | "\(.number)\t\(.title)"' || true)
+          while IFS=$'\t' read -r num title; do
+            [[ -z "${num}" ]] && continue
+            alert_date=$(grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}' <<<"${title}" || true)
+            if [[ -n "${alert_date}" ]] && ls "md/${alert_date}"-offers*.md >/dev/null 2>&1; then
+              gh issue close "${num}" --repo "${REPO}" --comment "Closing: md/${alert_date}-offers*.md is now in the repo." || true
+            fi
+          done <<<"${ALERTS}"
