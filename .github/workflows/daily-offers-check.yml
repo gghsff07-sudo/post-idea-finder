@@ -25,8 +25,10 @@ jobs:
     name: Verify the daily offers file
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: Checkout (full history so deletion detection works)
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Check offers file, alert if missing
         env:
@@ -56,17 +58,53 @@ jobs:
           done
 
           if [[ -z "$found" ]]; then
-            echo "::error::No offers file found for ${DATES[*]}. The daily Offer Scout run may have failed."
+            echo "::error::No offers file found for ${DATES[*]}."
             TITLE="Offer Scout: no offers file for ${DATES[0]}"
+
+            # Distinguish "file was pushed then deleted" from "run never happened".
+            DELETION=""
+            DELETED_DATE=""
+            for d in "${DATES[@]}"; do
+              DEL=$(git log --diff-filter=D --format='%h %s' -1 -- "md/${d}"-offers*.md || true)
+              if [[ -n "${DEL}" ]]; then
+                DELETION="${DEL}"
+                DELETED_DATE="${d}"
+                break
+              fi
+            done
+
+            if [[ -n "${DELETION}" ]]; then
+              BODY=$(cat <<EOF
+          The daily check found no md/${DELETED_DATE}-offers.md, but git history shows the file WAS pushed and then deleted.
+
+          Deletion commit: ${DELETION}
+
+          If the deletion was intentional, close this issue and remove or adjust this workflow. If not, restore the file from git history instead of re-running the research, e.g. in the agent workspace (/home/z/my-project/post-idea-finder):
+
+              git pull --ff-only origin main
+              git revert <deletion-commit>
+              git push origin main
+
+          See docs/OFFER_SCOUT_RUNBOOK.md, section 'Watchdog alerts'.
+
+          This issue closes automatically once the file lands in the repo again.
+          EOF
+          )
+            else
+              BODY=$(cat <<EOF
+          The scheduled check found no md/${DATES[0]}-offers.md file (yesterday's file was also checked and is missing).
+
+          What to do: start the Offer Scout agent and send it the daily trigger prompt from the 'Daily trigger' section of docs/OFFER_SCOUT_RUNBOOK.md (workspace /home/z/my-project). The agent will research and verify offers, write md/${DATES[0]}-offers.md, and push it via scripts/offer_scout_push.sh.
+
+          This issue closes automatically once the file lands in the repo.
+          EOF
+          )
+            fi
+
             EXISTING=$(gh issue list --repo "${REPO}" --label offer-scout --state open --json title --jq '.[].title' || true)
             if grep -qxF "${TITLE}" <<<"${EXISTING}"; then
               echo "An open alert for ${DATES[0]} already exists; not filing a duplicate."
             else
-              BODY="The scheduled check found no md/${DATES[0]}-offers.md file (yesterday's file was also checked and is missing).
-
-          What to do: start the Offer Scout agent and send it the daily trigger prompt from the 'Daily trigger' section of scripts/OFFER_SCOUT_RUNBOOK.md (workspace /home/z/my-project). The agent will research and verify offers, write md/${DATES[0]}-offers.md, and push it via scripts/offer_scout_push.sh.
-
-          This issue closes automatically once the file lands in the repo."
               gh issue create --repo "${REPO}" --label offer-scout --title "${TITLE}" --body "${BODY}"
             fi
             exit 1
