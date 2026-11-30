@@ -1,0 +1,62 @@
+name: Daily offers check
+
+# Runs shortly after the daily 09:00 (Asia/Colombo, UTC+5:30) Offer Scout
+# run should have pushed — 04:30 UTC. Fails if today's (or yesterday's, to
+# tolerate timezone edges) offers file is missing, so a silent missed run
+# becomes a visible red X and an email from GitHub.
+
+on:
+  schedule:
+    - cron: '40 4 * * *'   # 10:10 Asia/Colombo daily
+  workflow_dispatch:        # allow manual runs from the Actions tab
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Verify today's offers file exists
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check for today's offers file (Asia/Colombo)
+        run: |
+          set -euo pipefail
+          # GitHub runners are UTC; compute the Colombo date explicitly.
+          COLOMBO_TODAY=$(TZ=Asia/Colombo date +%F)
+          COLOMBO_YESTERDAY=$(TZ=Asia/Colombo date -d 'yesterday' +%F)
+          echo "Colombo today: ${COLOMBO_TODAY}, yesterday: ${COLOMBO_YESTERDAY}"
+
+          found=""
+          for d in "${COLOMBO_TODAY}" "${COLOMBO_YESTERDAY}"; do
+            if ls md/${d}-offers*.md >/dev/null 2>&1; then
+              found="${d}"
+              break
+            fi
+          done
+
+          if [[ -z "$found" ]]; then
+            echo "::error::No offers file found for ${COLOMBO_TODAY} or ${COLOMBO_YESTERDAY}. The daily Offer Scout run may have failed."
+            exit 1
+          fi
+
+          echo "Found offers file(s): $(ls md/${found}-offers*.md)"
+          FILE=$(ls md/${found}-offers*.md | sort -V | tail -n 1)
+
+          # Sanity checks on the file content
+          if ! grep -q "^# Offers for ${found} (Asia/Colombo)" "$FILE"; then
+            echo "::error::${FILE} is missing the required H1 heading."
+            exit 1
+          fi
+          if ! grep -q '^\*\*Summary:\*\*' "$FILE"; then
+            echo "::error::${FILE} is missing the Summary line."
+            exit 1
+          fi
+          if ! grep -q '^## Run log' "$FILE"; then
+            echo "::error::${FILE} is missing the Run log section."
+            exit 1
+          fi
+
+          echo "OK: ${FILE} passed structure checks."
